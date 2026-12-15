@@ -97,8 +97,8 @@ func int run3D (){
   string dualMode     = getARGV("--mode", "smooth_dual");
   int smoothIterations = getARGV("--smooth_iterations", 0);
   real smoothRelaxation = getARGV("--smooth_relaxation", 0.3);
-  int jitterAttempts = getARGV("--jitter_attempts", 3);
-  real jitterAmplitude = getARGV("--jitter_amplitude", 1.e-4);
+  int meshPerturbationAttempts = getARGV("--mesh_perturbation_attempts", 3);
+  real meshPerturbationFactor = getARGV("--mesh_perturbation_factor", 1.e-4);
 
   mesh3 Th3 = loadTheMesh3(ThName, MedMeshName);
 
@@ -121,8 +121,8 @@ func int run3D (){
       medMeshName = MedMeshName,
       smoothIterations = smoothIterations,
       smoothRelaxation = smoothRelaxation,
-      jitterAttempts = jitterAttempts,
-      jitterAmplitude = jitterAmplitude);
+      meshPerturbationAttempts = meshPerturbationAttempts,
+      meshPerturbationFactor = meshPerturbationFactor);
 
   if (numberOfPolyhedra <= 0) {
     cout << "PDMT failed to build a 3D dual mesh" << endl;
