@@ -1076,7 +1076,7 @@ inline void removeCollinearPolygonVertices(
   }
 }
 
-inline bool trianglesAreCoplanar(
+inline bool trianglesAreCoplanarRelative(
     const std::array<long, 3> &first,
     const std::array<long, 3> &second,
     const std::vector<Point> &points) {
@@ -1110,6 +1110,59 @@ inline bool trianglesAreCoplanar(
       firstNormal, minus(points[second[0]], points[first[0]]))) /
       norm(firstNormal);
   return planeDistance <= scale * 1.e-9;
+}
+
+inline bool trianglesAreCoplanar(
+    const std::array<long, 3> &first,
+    const std::array<long, 3> &second,
+    const std::vector<Point> &points) {
+  if (trianglesAreCoplanarRelative(first, second, points))
+    return true;
+
+  // Fallback for micrometre-sized sliver triangles (a Voronoi vertex lying
+  // almost on a primal edge). Their normal carries an angular error of order
+  // (coordinate round-off) / (triangle size), easily 1e-6 rad, so the test
+  // above, which compares normals and measures the distance with the first
+  // triangle's normal, wrongly splits them off the merged face and leaves a
+  // spurious notch in its boundary loop. Here the vertices of the smaller
+  // triangle are measured against the plane of the larger one, whose normal
+  // is reliable, with an absolute floor at the round-off of the coordinates.
+  const Point firstNormal = cross(
+      minus(points[first[1]], points[first[0]]),
+      minus(points[first[2]], points[first[0]]));
+  const Point secondNormal = cross(
+      minus(points[second[1]], points[second[0]]),
+      minus(points[second[2]], points[second[0]]));
+  const bool firstIsLarger = norm(firstNormal) >= norm(secondNormal);
+  const std::array<long, 3> &large = firstIsLarger ? first : second;
+  const std::array<long, 3> &small = firstIsLarger ? second : first;
+  const Point &largeNormal = firstIsLarger ? firstNormal : secondNormal;
+  const double largeNormalNorm = norm(largeNormal);
+  if (largeNormalNorm == 0.0)
+    return false;
+
+  double largeScale = 0.0;
+  double magnitude = 0.0;
+  for (int vertex = 0; vertex < 3; ++vertex) {
+    largeScale = std::max(largeScale,
+        norm(minus(points[large[vertex]], points[large[(vertex + 1) % 3]])));
+    const Point &p = points[large[vertex]];
+    const Point &q = points[small[vertex]];
+    magnitude = std::max(magnitude, std::max(std::abs(p.x),
+                         std::max(std::abs(p.y), std::abs(p.z))));
+    magnitude = std::max(magnitude, std::max(std::abs(q.x),
+                         std::max(std::abs(q.y), std::abs(q.z))));
+  }
+
+  double planeDistance = 0.0;
+  for (int vertex = 0; vertex < 3; ++vertex)
+    planeDistance = std::max(planeDistance, std::abs(dot(
+        largeNormal, minus(points[small[vertex]], points[large[0]]))) /
+        largeNormalNorm);
+
+  const double roundoff =
+      1.e3 * std::numeric_limits<double>::epsilon() * magnitude;
+  return planeDistance <= std::max(largeScale * 1.e-9, roundoff);
 }
 
 inline std::vector<std::vector<long> > connectedTriangleComponents(
