@@ -21,7 +21,7 @@ EXTRA_DIST = check_2d_dual_vtu.py check_3d_planarity.py check_3d_regularization.
 	check_3s_circumcentric.py check_3s_regularization.py open_surface.msh3d \
 	non_delaunay_pair.mesh3d obtuse_delaunay_pair.mesh3d disconnected_tets.mesh \
 	near_degenerate_voronoi_vertex.mesh near_degenerate_voronoi_vertex_boundary.mesh \
-	NonDelaunayVoronoi3D.edp regular_pentagon.mesh \
+	mesh_requiring_perturbation.mesh NonDelaunayVoronoi3D.edp regular_pentagon.mesh \
 	regular_surface.msh3d regular_tetra.mesh3d
 
 # These tests load build-tree plugins directly and bypass run/PDMT, which
@@ -75,8 +75,9 @@ test-3d: UnitTest3D.edp NonDelaunayVoronoi3D.edp single_tetra.mesh3d \
 	python3 ./check_3d_planarity.py disconnected_tets_circumcentric_0000.vtu --check-simple --check-closed --expected-volume 0.66675
 
 test-3d-circumcentric-cli: check_3d_planarity.py near_degenerate_voronoi_vertex.mesh \
-	near_degenerate_voronoi_vertex_boundary.mesh
-	rm -f near_degenerate_voronoi_vertex_cli_0000.vtu near_degenerate_voronoi_vertex_boundary_cli_0000.vtu
+	near_degenerate_voronoi_vertex_boundary.mesh mesh_requiring_perturbation.mesh
+	rm -f near_degenerate_voronoi_vertex_cli_0000.vtu near_degenerate_voronoi_vertex_boundary_cli_0000.vtu \
+		mesh_requiring_perturbation_cli_0000.vtu
 	./../run/PDMT --dimension 3 --mesh near_degenerate_voronoi_vertex.mesh \
 		--mode circumcentric_dual --out_mesh near_degenerate_voronoi_vertex_cli.vtu > near_degenerate_voronoi_vertex_cli.log
 	python3 ./check_3d_planarity.py near_degenerate_voronoi_vertex_cli_0000.vtu \
@@ -85,6 +86,12 @@ test-3d-circumcentric-cli: check_3d_planarity.py near_degenerate_voronoi_vertex.
 		--mode circumcentric_dual --out_mesh near_degenerate_voronoi_vertex_boundary_cli.vtu > near_degenerate_voronoi_vertex_boundary_cli.log
 	python3 ./check_3d_planarity.py near_degenerate_voronoi_vertex_boundary_cli_0000.vtu \
 		--check-simple --check-closed --expected-volume 393.4114628117377 --volume-tolerance 1e-6
+	./../run/PDMT --dimension 3 --mesh mesh_requiring_perturbation.mesh \
+		--mode circumcentric_dual --out_mesh mesh_requiring_perturbation_cli.vtu \
+		> mesh_requiring_perturbation_cli.log 2>&1
+	grep -q '^WARNING:.*input mesh perturbation' mesh_requiring_perturbation_cli.log
+	python3 ./check_3d_planarity.py mesh_requiring_perturbation_cli_0000.vtu \
+		--check-simple --check-closed --expected-volume 57574.70744405691 --volume-tolerance 1e-6
 
 test-conserve-edge: UnitTestConserveEdge.edp physical_edge.msh3d
 	$(MED_TEST_ENV) $(FFMPI) -np 1 UnitTestConserveEdge.edp -v 0 -nw > UnitTestConserveEdge.log
