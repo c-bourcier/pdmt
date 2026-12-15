@@ -18,6 +18,7 @@
 #include <limits>
 #include <iomanip>
 #include <map>
+#include <random>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -1589,17 +1590,6 @@ inline void mergeTriangleFans(
 // construction can fail. Moving the interior vertices by a tiny amount
 // removes these degeneracies; boundary vertices stay fixed, so the
 // domain and its boundary patches are unchanged.
-inline double jitterUnit(unsigned long long seed, unsigned long long index) {
-  // splitmix64: reproducible on every platform, unlike <random>
-  // distributions. Returns a value in [-1, 1).
-  unsigned long long z = seed * 0x9E3779B97F4A7C15ULL + index + 1ULL;
-  z += 0x9E3779B97F4A7C15ULL;
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  z = z ^ (z >> 31);
-  return static_cast<double>(z >> 11) * (2.0 / 9007199254740992.0) - 1.0;
-}
-
 // Moves every non-fixed vertex of original by at most amplitude in each
 // coordinate and stores the result in sites. The amplitude is halved until
 // no tetrahedron changes orientation or becomes flat. Returns the
@@ -1608,7 +1598,7 @@ inline double perturbInteriorSites(
     std::vector<Point> &sites, const std::vector<Point> &original,
     const std::vector<char> &fixed,
     const std::vector<std::array<long, 4> > &tets, double amplitude,
-    unsigned long long seed) {
+    std::mt19937::result_type seed) {
   std::vector<double> originalVolume(tets.size());
   for (std::size_t tet = 0; tet < tets.size(); ++tet)
     originalVolume[tet] = signedTetVolume6(
@@ -1616,13 +1606,16 @@ inline double perturbInteriorSites(
         original[tets[tet][2]], original[tets[tet][3]]);
 
   for (int halving = 0; halving < 30 && amplitude > 0.0; ++halving) {
+    // Reuse the same samples when reducing the amplitude.
+    std::mt19937 generator(seed);
+    std::uniform_real_distribution<double> displacement(-1.0, 1.0);
     sites = original;
     for (std::size_t vertex = 0; vertex < fixed.size(); ++vertex) {
       if (fixed[vertex])
         continue;
-      sites[vertex].x += amplitude * jitterUnit(seed, 3 * vertex);
-      sites[vertex].y += amplitude * jitterUnit(seed, 3 * vertex + 1);
-      sites[vertex].z += amplitude * jitterUnit(seed, 3 * vertex + 2);
+      sites[vertex].x += amplitude * displacement(generator);
+      sites[vertex].y += amplitude * displacement(generator);
+      sites[vertex].z += amplitude * displacement(generator);
     }
     bool valid = true;
     for (std::size_t tet = 0; tet < tets.size() && valid; ++tet) {
@@ -1676,8 +1669,8 @@ basicAC_F0::name_and_type pdmtBuildDual3D_Op::name_param[] = {
     {"medMeshName", &typeid(std::string *)},
     {"smoothIterations", &typeid(long)},
     {"smoothRelaxation", &typeid(double)},
-    {"jitterAttempts", &typeid(long)},
-    {"jitterAmplitude", &typeid(double)}};
+    {"meshPerturbationAttempts", &typeid(long)},
+    {"meshPerturbationFactor", &typeid(double)}};
 
 class pdmtBuildDual3D : public OneOperator {
 public:
@@ -1711,9 +1704,9 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
       nargs[10] ? GetAny<long>((*nargs[10])(stack)) : 0;
   const double smoothRelaxation =
       nargs[11] ? GetAny<double>((*nargs[11])(stack)) : 0.3;
-  const long jitterAttempts =
+  const long meshPerturbationAttempts =
       nargs[12] ? GetAny<long>((*nargs[12])(stack)) : 3;
-  const double jitterAmplitude =
+  const double meshPerturbationFactor =
       nargs[13] ? GetAny<double>((*nargs[13])(stack)) : 1.e-4;
   if (nargs[6])
     meshFile = *GetAny<std::string *>((*nargs[6])(stack));
@@ -1736,10 +1729,10 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
     ExecError("PdmtBuildDual3D: smoothIterations must be non-negative");
   if (smoothRelaxation <= 0.0 || smoothRelaxation > 1.0)
     ExecError("PdmtBuildDual3D: smoothRelaxation must be in (0,1]");
-  if (jitterAttempts < 0)
-    ExecError("PdmtBuildDual3D: jitterAttempts must be non-negative");
-  if (!(jitterAmplitude > 0.0) || jitterAmplitude > 0.1)
-    ExecError("PdmtBuildDual3D: jitterAmplitude must be in (0,0.1]");
+  if (meshPerturbationAttempts < 0)
+    ExecError("PdmtBuildDual3D: meshPerturbationAttempts must be non-negative");
+  if (!(meshPerturbationFactor > 0.0) || meshPerturbationFactor > 0.1)
+    ExecError("PdmtBuildDual3D: meshPerturbationFactor must be in (0,0.1]");
   const bool smoothDual = mode == "smooth_dual";
   const bool circumcentricDual = mode == "circumcentric_dual";
   if (circumcentricDual && smoothIterations > 0)
@@ -1831,7 +1824,7 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
       shortestEdge = std::min(shortestEdge, std::sqrt(squaredDistance(
           pointList[(*edge)[0]], pointList[(*edge)[1]])));
     const std::vector<Point> originalSites(pointList);
-    const bool canJitter =
+    const bool hasInteriorVertices =
         std::find(fixedVertex.begin(), fixedVertex.end(), 0) !=
         fixedVertex.end();
 
@@ -2208,29 +2201,29 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
       try {
         return buildCircumcentricDual();
       } catch (std::exception &error) {
-        if (attempt >= jitterAttempts || !canJitter)
+        if (attempt >= meshPerturbationAttempts || !hasInteriorVertices)
           throw;
         failure = error.what();
       } catch (...) {
-        if (attempt >= jitterAttempts || !canJitter)
+        if (attempt >= meshPerturbationAttempts || !hasInteriorVertices)
           throw;
         failure = "unknown error";
       }
       failure = failure.substr(0, failure.find('\n'));
-      const double requested =
-          jitterAmplitude * shortestEdge * std::ldexp(1.0, static_cast<int>(attempt));
+      const double requested = meshPerturbationFactor * shortestEdge *
+                               std::ldexp(1.0, static_cast<int>(attempt));
       const double used = perturbInteriorSites(
           pointList, originalSites, fixedVertex, tetVertices, requested,
-          static_cast<unsigned long long>(attempt + 1));
+          static_cast<std::mt19937::result_type>(attempt + 1));
       std::cout << "PDMT 3D circumcentric_dual: attempt " << attempt + 1
                 << " failed (" << failure << ")" << std::endl;
       if (used == 0.0)
         ExecError("PdmtBuildDual3D: circumcentric_dual failed and the interior vertices could not be perturbed without inverting a tetrahedron");
-      std::cout << "PDMT 3D circumcentric_dual: retrying with the interior "
-                << "primal vertices moved by at most " << used
-                << " per coordinate (" << used / shortestEdge
+      std::cerr << "WARNING: PDMT 3D circumcentric_dual is retrying with "
+                << "input mesh perturbation. Interior vertices were moved by at most "
+                << used << " per coordinate (" << used / shortestEdge
                 << " x shortest edge, seed " << attempt + 1
-                << "); boundary vertices are unchanged" << std::endl;
+                << "). Boundary vertices stayed fixed." << std::endl;
     }
   }
 
