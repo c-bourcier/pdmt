@@ -20,6 +20,7 @@ maintainer-clean-local: clean-local
 EXTRA_DIST = check_2d_dual_vtu.py check_3d_planarity.py check_3d_regularization.py \
 	check_3s_circumcentric.py check_3s_regularization.py open_surface.msh3d \
 	non_delaunay_pair.mesh3d obtuse_delaunay_pair.mesh3d disconnected_tets.mesh \
+	near_degenerate_voronoi_vertex.mesh near_degenerate_voronoi_vertex_boundary.mesh \
 	NonDelaunayVoronoi3D.edp regular_pentagon.mesh \
 	regular_surface.msh3d regular_tetra.mesh3d
 
@@ -34,7 +35,8 @@ if HAVEMED
 MED_TEST_ENV += LD_LIBRARY_PATH="$(hdf5)/lib:$(medfile)/lib:$(medcoupling)/lib:$${LD_LIBRARY_PATH}"
 endif
 
-check-local: test-vtk test-msh test-mesh test-med test-2d-modes test-3d test-conserve-edge test-3s test-med-3d
+check-local: test-vtk test-msh test-mesh test-med test-2d-modes test-3d \
+	test-3d-circumcentric-cli test-conserve-edge test-3s test-med-3d
 	@echo ""
 	@echo "*============================================================*"
 	@echo " performing check for pdmt"
@@ -68,6 +70,18 @@ test-3d: UnitTest3D.edp NonDelaunayVoronoi3D.edp single_tetra.mesh3d \
 	$(MED_TEST_ENV) $(FFMPI) -np 1 NonDelaunayVoronoi3D.edp -v 0 -nw > NonDelaunayVoronoi3D.log
 	python3 ./check_3d_planarity.py non_delaunay_circumcentric_0000.vtu --check-simple --check-closed --expected-volume 0.1833333333333333 --volume-tolerance 1e-8
 	python3 ./check_3d_planarity.py disconnected_tets_circumcentric_0000.vtu --check-simple --check-closed --expected-volume 0.66675
+
+test-3d-circumcentric-cli: check_3d_planarity.py near_degenerate_voronoi_vertex.mesh \
+	near_degenerate_voronoi_vertex_boundary.mesh
+	rm -f near_degenerate_voronoi_vertex_cli_0000.vtu near_degenerate_voronoi_vertex_boundary_cli_0000.vtu
+	./../run/PDMT --dimension 3 --mesh near_degenerate_voronoi_vertex.mesh \
+		--mode circumcentric_dual --out_mesh near_degenerate_voronoi_vertex_cli.vtu > near_degenerate_voronoi_vertex_cli.log
+	python3 ./check_3d_planarity.py near_degenerate_voronoi_vertex_cli_0000.vtu \
+		--check-simple --check-closed --expected-volume 61.95013302692671 --volume-tolerance 1e-6
+	./../run/PDMT --dimension 3 --mesh near_degenerate_voronoi_vertex_boundary.mesh \
+		--mode circumcentric_dual --out_mesh near_degenerate_voronoi_vertex_boundary_cli.vtu > near_degenerate_voronoi_vertex_boundary_cli.log
+	python3 ./check_3d_planarity.py near_degenerate_voronoi_vertex_boundary_cli_0000.vtu \
+		--check-simple --check-closed --expected-volume 393.4114628117377 --volume-tolerance 1e-6
 
 test-conserve-edge: UnitTestConserveEdge.edp physical_edge.msh3d
 	$(MED_TEST_ENV) $(FFMPI) -np 1 UnitTestConserveEdge.edp -v 0 -nw > UnitTestConserveEdge.log
