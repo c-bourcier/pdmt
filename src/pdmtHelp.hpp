@@ -43,13 +43,6 @@ int PdmtHelp()
                          defaults: smooth_dual for 2D/3D, subdivided_dual for 3S
   --smooth_iterations: Boundary-aware area/volume passes in 2D/3D/3S (default: 0)
   --smooth_relaxation: 2D/3D/3S balancing relaxation in (0,1] (default: 0.3)
-  --jitter_attempts  : 3D circumcentric_dual only: if the construction fails,
-                       retry up to N times with the interior vertices moved
-                       slightly at random; 0 disables (default: 3)
-  --jitter_amplitude : 3D circumcentric_dual only: first retry moves each
-                       interior vertex by at most this fraction of the
-                       shortest edge per coordinate, doubled at each new
-                       retry (default: 1e-4)
   --out_mesh         : Provide name for saved mesh
                          accepts: .med, .vtu, .vtk, .typ2
   --square_mesh_size : Provide mesh size for square mesh
@@ -58,6 +51,14 @@ int PdmtHelp()
                        works only with '--mesh circle'
   --med_mesh_name    : Select a named mesh in a MED file. defaults to the first 
                        mesh in the file. works with MED input '--mesh file.med'
+  --mesh_perturbation_attempts : 3D circumcentric_dual only. If construction fails, retry 
+                                   up to N times with small  random  displacements of the
+                                   input mesh's interior vertices. Boundary vertices stay 
+                                   fixed. Use 0 to disable (default: 3).
+  --mesh_perturbation_factor   : 3D circumcentric_dual only. Coordinate  displacement  on 
+                                   the first retry at this  fraction  of the input mesh's
+                                   shortest edge. The cap doubles  with  each  subsequent
+                                   retry (default: 1e-4).
 
 ===================================================================
                             Usage Examples
