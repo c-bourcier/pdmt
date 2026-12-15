@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <iomanip>
 #include <map>
 #include <set>
 #include <sstream>
@@ -667,6 +668,24 @@ inline bool polygonHasSelfIntersection(
   const double lengthTolerance = scale * 1.e-12;
   const double areaTolerance = scale * scale * 1.e-12;
 
+  // Collinearity is decided with a distance tolerance (distance of a point
+  // to the line of a segment = |orientation| / segment length), not with a
+  // fixed area. A fixed area tolerance of scale^2 * 1e-12 amounts to a
+  // distance tolerance of scale^2 * 1e-12 / length, i.e. centimetres around
+  // a 1e-8 m edge, so every turn next to a micrometre edge was taken as
+  // collinear and a genuine micro-notch was rejected as a reversing spike.
+  // The floor is the round-off of the coordinates themselves.
+  double magnitude = 0.0;
+  for (std::vector<long>::const_iterator vertex = polygon.begin();
+       vertex != polygon.end(); ++vertex) {
+    const Point &point = points[*vertex];
+    magnitude = std::max(magnitude, std::max(std::abs(point.x),
+                         std::max(std::abs(point.y), std::abs(point.z))));
+  }
+  const double distanceTolerance = std::max(
+      lengthTolerance,
+      1.e3 * std::numeric_limits<double>::epsilon() * magnitude);
+
   const double normalComponent[3] = {
       std::abs(planeNormal.x), std::abs(planeNormal.y),
       std::abs(planeNormal.z)};
@@ -685,21 +704,30 @@ inline bool polygonHasSelfIntersection(
     projected.push_back(projectPoint(points[*vertex], droppedCoordinate));
 
   const long edgeCount = static_cast<long>(projected.size());
+  std::vector<double> edgeLength(edgeCount);
+  for (long edge = 0; edge < edgeCount; ++edge) {
+    const Point2D &a = projected[edge];
+    const Point2D &b = projected[(edge + 1) % edgeCount];
+    edgeLength[edge] = std::sqrt((b.x - a.x) * (b.x - a.x) +
+                                 (b.y - a.y) * (b.y - a.y));
+  }
+
   for (long first = 0; first < edgeCount; ++first) {
     const long firstNext = (first + 1) % edgeCount;
     const Point2D &a = projected[first];
     const Point2D &b = projected[firstNext];
     const double edgeDx = b.x - a.x;
     const double edgeDy = b.y - a.y;
-    if (edgeDx * edgeDx + edgeDy * edgeDy <=
-        lengthTolerance * lengthTolerance)
+    if (edgeLength[first] <= lengthTolerance)
       return true;
 
     // Adjacent collinear edges which reverse direction overlap in their
     // interiors.  Ordinary straight-through collinear vertices are valid.
     const long previous = (first + edgeCount - 1) % edgeCount;
     const Point2D &p = projected[previous];
-    if (std::abs(orientation2D(p, a, b)) <= areaTolerance) {
+    const double turnTolerance =
+        distanceTolerance * std::max(edgeLength[previous], edgeLength[first]);
+    if (std::abs(orientation2D(p, a, b)) <= turnTolerance) {
       const double incomingX = a.x - p.x;
       const double incomingY = a.y - p.y;
       if (incomingX * edgeDx + incomingY * edgeDy <
@@ -707,29 +735,31 @@ inline bool polygonHasSelfIntersection(
         return true;
     }
 
+    const double firstTolerance = distanceTolerance * edgeLength[first];
     for (long second = first + 1; second < edgeCount; ++second) {
       const long secondNext = (second + 1) % edgeCount;
       if (second == firstNext || secondNext == first)
         continue;
       const Point2D &c = projected[second];
       const Point2D &d = projected[secondNext];
+      const double secondTolerance = distanceTolerance * edgeLength[second];
       const double abc = orientation2D(a, b, c);
       const double abd = orientation2D(a, b, d);
       const double cda = orientation2D(c, d, a);
       const double cdb = orientation2D(c, d, b);
-      const int abcSign = orientationSign(abc, areaTolerance);
-      const int abdSign = orientationSign(abd, areaTolerance);
-      const int cdaSign = orientationSign(cda, areaTolerance);
-      const int cdbSign = orientationSign(cdb, areaTolerance);
+      const int abcSign = orientationSign(abc, firstTolerance);
+      const int abdSign = orientationSign(abd, firstTolerance);
+      const int cdaSign = orientationSign(cda, secondTolerance);
+      const int cdbSign = orientationSign(cdb, secondTolerance);
       if ((abcSign * abdSign < 0 && cdaSign * cdbSign < 0) ||
-          (abcSign == 0 && pointOnSegment2D(c, a, b, lengthTolerance,
-                                            areaTolerance)) ||
-          (abdSign == 0 && pointOnSegment2D(d, a, b, lengthTolerance,
-                                            areaTolerance)) ||
-          (cdaSign == 0 && pointOnSegment2D(a, c, d, lengthTolerance,
-                                            areaTolerance)) ||
-          (cdbSign == 0 && pointOnSegment2D(b, c, d, lengthTolerance,
-                                            areaTolerance)))
+          (abcSign == 0 && pointOnSegment2D(c, a, b, distanceTolerance,
+                                            firstTolerance)) ||
+          (abdSign == 0 && pointOnSegment2D(d, a, b, distanceTolerance,
+                                            firstTolerance)) ||
+          (cdaSign == 0 && pointOnSegment2D(a, c, d, distanceTolerance,
+                                            secondTolerance)) ||
+          (cdbSign == 0 && pointOnSegment2D(b, c, d, distanceTolerance,
+                                            secondTolerance)))
         return true;
     }
   }
@@ -751,7 +781,20 @@ inline bool polygonIsPlanar(const std::vector<long> &polygon,
   // very small clipped face can amplify it.  This tolerance still limits the
   // normalized warp to 1e-8; visibly warped or crossed polygons remain
   // rejected, and internal bisector faces are normally many orders tighter.
-  const double tolerance = scale * 1.e-8;
+  // Absolute floor at the round-off of the coordinates: for a sub-micrometre
+  // face (nearly cospherical sites), the plane normal is computed from the
+  // polygon itself and its angular error makes the residual exceed
+  // scale * 1e-8 even though every vertex lies on the bisector plane.
+  double magnitude = 0.0;
+  for (std::vector<long>::const_iterator vertex = polygon.begin();
+       vertex != polygon.end(); ++vertex) {
+    const Point &point = points[*vertex];
+    magnitude = std::max(magnitude, std::max(std::abs(point.x),
+                         std::max(std::abs(point.y), std::abs(point.z))));
+  }
+  const double tolerance = std::max(
+      scale * 1.e-8,
+      1.e3 * std::numeric_limits<double>::epsilon() * magnitude);
   for (std::vector<long>::const_iterator vertex = polygon.begin() + 1;
        vertex != polygon.end(); ++vertex)
     if (std::abs(dot(minus(points[*vertex], origin), planeNormal)) /
@@ -1226,7 +1269,8 @@ inline std::vector<std::vector<long> > connectedTriangleComponents(
 inline std::vector<long> componentBoundaryLoop(
     const std::vector<long> &component,
     const std::vector<std::array<long, 3> > &faces,
-    long groupType, long groupFirst, long groupSecond) {
+    long groupType, long groupFirst, long groupSecond,
+    const std::vector<Point> *points = 0) {
   std::map<EdgeKey, int> edgeCount;
   for (std::vector<long>::const_iterator id = component.begin(); id != component.end(); ++id) {
     const std::array<long, 3> &face = faces[*id];
@@ -1254,8 +1298,32 @@ inline std::vector<long> componentBoundaryLoop(
     ExecError("PdmtBuildDual3D: a merged dual face has fewer than three boundary vertices");
   for (std::map<long, std::vector<long> >::const_iterator vertex = boundaryAdjacency.begin();
        vertex != boundaryAdjacency.end(); ++vertex)
-    if (vertex->second.size() != 2)
-      ExecError("PdmtBuildDual3D: a triangle fan does not have one simple boundary loop");
+    if (vertex->second.size() != 2) {
+      std::ostringstream message;
+      message << "PdmtBuildDual3D: a triangle fan does not have one simple "
+              << "boundary loop while merging "
+              << (groupType ? "boundary cell/patch " : "cell interface ")
+              << groupFirst << "/" << groupSecond << "; vertex "
+              << vertex->first << " has " << vertex->second.size()
+              << " boundary neighbours";
+      // Every boundary vertex of the merged fan, with its boundary
+      // neighbours: the faulty vertex is the one without exactly two.
+      message << std::setprecision(17) << "\n  boundary vertices (id : x y z : neighbours):";
+      for (std::map<long, std::vector<long> >::const_iterator other =
+               boundaryAdjacency.begin();
+           other != boundaryAdjacency.end(); ++other) {
+        message << "\n   " << other->first;
+        if (points)
+          message << " : " << (*points)[other->first].x << " "
+                  << (*points)[other->first].y << " "
+                  << (*points)[other->first].z;
+        message << " :";
+        for (std::vector<long>::const_iterator next = other->second.begin();
+             next != other->second.end(); ++next)
+          message << " " << *next;
+      }
+      ExecError(message.str());
+    }
 
   std::vector<long> loop;
   const long start = boundaryAdjacency.begin()->first;
@@ -1271,8 +1339,32 @@ inline std::vector<long> componentBoundaryLoop(
       ExecError("PdmtBuildDual3D: failed to order a merged dual face");
   } while (current != start);
 
-  if (loop.size() != boundaryAdjacency.size())
-    ExecError("PdmtBuildDual3D: a merged dual face contains multiple boundary loops");
+  if (loop.size() != boundaryAdjacency.size()) {
+    std::ostringstream message;
+    message << "PdmtBuildDual3D: a merged dual face contains multiple "
+            << "boundary loops while merging "
+            << (groupType ? "boundary cell/patch " : "cell interface ")
+            << groupFirst << "/" << groupSecond << " ("
+            << loop.size() << " of " << boundaryAdjacency.size()
+            << " boundary vertices in the first loop)";
+    std::set<long> inFirstLoop(loop.begin(), loop.end());
+    message << std::setprecision(17) << "\n  boundary vertices (id : x y z : neighbours : loop):";
+    for (std::map<long, std::vector<long> >::const_iterator other =
+             boundaryAdjacency.begin();
+         other != boundaryAdjacency.end(); ++other) {
+      message << "\n   " << other->first;
+      if (points)
+        message << " : " << (*points)[other->first].x << " "
+                << (*points)[other->first].y << " "
+                << (*points)[other->first].z;
+      message << " :";
+      for (std::vector<long>::const_iterator next = other->second.begin();
+           next != other->second.end(); ++next)
+        message << " " << *next;
+      message << " : " << (inFirstLoop.count(other->first) ? 1 : 2);
+    }
+    ExecError(message.str());
+  }
   return loop;
 }
 
@@ -1422,7 +1514,7 @@ inline void mergeTriangleFans(
          component != components.end(); ++component) {
       std::vector<long> loop = componentBoundaryLoop(
           *component, triangles, group->first[0],
-          group->first[1], group->first[2]);
+          group->first[1], group->first[2], &points);
       std::vector<long> simplified;
       for (std::vector<long>::const_iterator vertex = loop.begin(); vertex != loop.end(); ++vertex)
         if (!removablePoint[*vertex])
