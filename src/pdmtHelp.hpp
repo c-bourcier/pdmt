@@ -51,6 +51,14 @@ int PdmtHelp()
                        works only with '--mesh circle'
   --med_mesh_name    : Select a named mesh in a MED file. defaults to the first 
                        mesh in the file. works with MED input '--mesh file.med'
+  --mesh_perturbation_attempts : 3D circumcentric_dual only. If construction fails, retry 
+                                   up to N times with small  random  displacements of the
+                                   input mesh's interior vertices. Boundary vertices stay 
+                                   fixed. Use 0 to disable (default: 3).
+  --mesh_perturbation_factor   : 3D circumcentric_dual only. Coordinate  displacement  on 
+                                   the first retry at this  fraction  of the input mesh's
+                                   shortest edge. The cap doubles  with  each  subsequent
+                                   retry (default: 1e-4).
 
 ===================================================================
                             Usage Examples

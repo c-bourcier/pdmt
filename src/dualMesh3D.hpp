@@ -12,8 +12,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
+#include <iostream>
+#include <string>
 #include <limits>
+#include <iomanip>
 #include <map>
+#include <random>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -667,6 +672,24 @@ inline bool polygonHasSelfIntersection(
   const double lengthTolerance = scale * 1.e-12;
   const double areaTolerance = scale * scale * 1.e-12;
 
+  // Collinearity is decided with a distance tolerance (distance of a point
+  // to the line of a segment = |orientation| / segment length), not with a
+  // fixed area. A fixed area tolerance of scale^2 * 1e-12 amounts to a
+  // distance tolerance of scale^2 * 1e-12 / length, i.e. centimetres around
+  // a 1e-8 m edge, so every turn next to a micrometre edge was taken as
+  // collinear and a genuine micro-notch was rejected as a reversing spike.
+  // The floor is the round-off of the coordinates themselves.
+  double magnitude = 0.0;
+  for (std::vector<long>::const_iterator vertex = polygon.begin();
+       vertex != polygon.end(); ++vertex) {
+    const Point &point = points[*vertex];
+    magnitude = std::max(magnitude, std::max(std::abs(point.x),
+                         std::max(std::abs(point.y), std::abs(point.z))));
+  }
+  const double distanceTolerance = std::max(
+      lengthTolerance,
+      1.e3 * std::numeric_limits<double>::epsilon() * magnitude);
+
   const double normalComponent[3] = {
       std::abs(planeNormal.x), std::abs(planeNormal.y),
       std::abs(planeNormal.z)};
@@ -685,21 +708,30 @@ inline bool polygonHasSelfIntersection(
     projected.push_back(projectPoint(points[*vertex], droppedCoordinate));
 
   const long edgeCount = static_cast<long>(projected.size());
+  std::vector<double> edgeLength(edgeCount);
+  for (long edge = 0; edge < edgeCount; ++edge) {
+    const Point2D &a = projected[edge];
+    const Point2D &b = projected[(edge + 1) % edgeCount];
+    edgeLength[edge] = std::sqrt((b.x - a.x) * (b.x - a.x) +
+                                 (b.y - a.y) * (b.y - a.y));
+  }
+
   for (long first = 0; first < edgeCount; ++first) {
     const long firstNext = (first + 1) % edgeCount;
     const Point2D &a = projected[first];
     const Point2D &b = projected[firstNext];
     const double edgeDx = b.x - a.x;
     const double edgeDy = b.y - a.y;
-    if (edgeDx * edgeDx + edgeDy * edgeDy <=
-        lengthTolerance * lengthTolerance)
+    if (edgeLength[first] <= lengthTolerance)
       return true;
 
     // Adjacent collinear edges which reverse direction overlap in their
     // interiors.  Ordinary straight-through collinear vertices are valid.
     const long previous = (first + edgeCount - 1) % edgeCount;
     const Point2D &p = projected[previous];
-    if (std::abs(orientation2D(p, a, b)) <= areaTolerance) {
+    const double turnTolerance =
+        distanceTolerance * std::max(edgeLength[previous], edgeLength[first]);
+    if (std::abs(orientation2D(p, a, b)) <= turnTolerance) {
       const double incomingX = a.x - p.x;
       const double incomingY = a.y - p.y;
       if (incomingX * edgeDx + incomingY * edgeDy <
@@ -707,29 +739,31 @@ inline bool polygonHasSelfIntersection(
         return true;
     }
 
+    const double firstTolerance = distanceTolerance * edgeLength[first];
     for (long second = first + 1; second < edgeCount; ++second) {
       const long secondNext = (second + 1) % edgeCount;
       if (second == firstNext || secondNext == first)
         continue;
       const Point2D &c = projected[second];
       const Point2D &d = projected[secondNext];
+      const double secondTolerance = distanceTolerance * edgeLength[second];
       const double abc = orientation2D(a, b, c);
       const double abd = orientation2D(a, b, d);
       const double cda = orientation2D(c, d, a);
       const double cdb = orientation2D(c, d, b);
-      const int abcSign = orientationSign(abc, areaTolerance);
-      const int abdSign = orientationSign(abd, areaTolerance);
-      const int cdaSign = orientationSign(cda, areaTolerance);
-      const int cdbSign = orientationSign(cdb, areaTolerance);
+      const int abcSign = orientationSign(abc, firstTolerance);
+      const int abdSign = orientationSign(abd, firstTolerance);
+      const int cdaSign = orientationSign(cda, secondTolerance);
+      const int cdbSign = orientationSign(cdb, secondTolerance);
       if ((abcSign * abdSign < 0 && cdaSign * cdbSign < 0) ||
-          (abcSign == 0 && pointOnSegment2D(c, a, b, lengthTolerance,
-                                            areaTolerance)) ||
-          (abdSign == 0 && pointOnSegment2D(d, a, b, lengthTolerance,
-                                            areaTolerance)) ||
-          (cdaSign == 0 && pointOnSegment2D(a, c, d, lengthTolerance,
-                                            areaTolerance)) ||
-          (cdbSign == 0 && pointOnSegment2D(b, c, d, lengthTolerance,
-                                            areaTolerance)))
+          (abcSign == 0 && pointOnSegment2D(c, a, b, distanceTolerance,
+                                            firstTolerance)) ||
+          (abdSign == 0 && pointOnSegment2D(d, a, b, distanceTolerance,
+                                            firstTolerance)) ||
+          (cdaSign == 0 && pointOnSegment2D(a, c, d, distanceTolerance,
+                                            secondTolerance)) ||
+          (cdbSign == 0 && pointOnSegment2D(b, c, d, distanceTolerance,
+                                            secondTolerance)))
         return true;
     }
   }
@@ -751,7 +785,20 @@ inline bool polygonIsPlanar(const std::vector<long> &polygon,
   // very small clipped face can amplify it.  This tolerance still limits the
   // normalized warp to 1e-8; visibly warped or crossed polygons remain
   // rejected, and internal bisector faces are normally many orders tighter.
-  const double tolerance = scale * 1.e-8;
+  // Absolute floor at the round-off of the coordinates: for a sub-micrometre
+  // face (nearly cospherical sites), the plane normal is computed from the
+  // polygon itself and its angular error makes the residual exceed
+  // scale * 1e-8 even though every vertex lies on the bisector plane.
+  double magnitude = 0.0;
+  for (std::vector<long>::const_iterator vertex = polygon.begin();
+       vertex != polygon.end(); ++vertex) {
+    const Point &point = points[*vertex];
+    magnitude = std::max(magnitude, std::max(std::abs(point.x),
+                         std::max(std::abs(point.y), std::abs(point.z))));
+  }
+  const double tolerance = std::max(
+      scale * 1.e-8,
+      1.e3 * std::numeric_limits<double>::epsilon() * magnitude);
   for (std::vector<long>::const_iterator vertex = polygon.begin() + 1;
        vertex != polygon.end(); ++vertex)
     if (std::abs(dot(minus(points[*vertex], origin), planeNormal)) /
@@ -1226,7 +1273,8 @@ inline std::vector<std::vector<long> > connectedTriangleComponents(
 inline std::vector<long> componentBoundaryLoop(
     const std::vector<long> &component,
     const std::vector<std::array<long, 3> > &faces,
-    long groupType, long groupFirst, long groupSecond) {
+    long groupType, long groupFirst, long groupSecond,
+    const std::vector<Point> *points = 0) {
   std::map<EdgeKey, int> edgeCount;
   for (std::vector<long>::const_iterator id = component.begin(); id != component.end(); ++id) {
     const std::array<long, 3> &face = faces[*id];
@@ -1254,8 +1302,32 @@ inline std::vector<long> componentBoundaryLoop(
     ExecError("PdmtBuildDual3D: a merged dual face has fewer than three boundary vertices");
   for (std::map<long, std::vector<long> >::const_iterator vertex = boundaryAdjacency.begin();
        vertex != boundaryAdjacency.end(); ++vertex)
-    if (vertex->second.size() != 2)
-      ExecError("PdmtBuildDual3D: a triangle fan does not have one simple boundary loop");
+    if (vertex->second.size() != 2) {
+      std::ostringstream message;
+      message << "PdmtBuildDual3D: a triangle fan does not have one simple "
+              << "boundary loop while merging "
+              << (groupType ? "boundary cell/patch " : "cell interface ")
+              << groupFirst << "/" << groupSecond << "; vertex "
+              << vertex->first << " has " << vertex->second.size()
+              << " boundary neighbours";
+      // Every boundary vertex of the merged fan, with its boundary
+      // neighbours: the faulty vertex is the one without exactly two.
+      message << std::setprecision(17) << "\n  boundary vertices (id : x y z : neighbours):";
+      for (std::map<long, std::vector<long> >::const_iterator other =
+               boundaryAdjacency.begin();
+           other != boundaryAdjacency.end(); ++other) {
+        message << "\n   " << other->first;
+        if (points)
+          message << " : " << (*points)[other->first].x << " "
+                  << (*points)[other->first].y << " "
+                  << (*points)[other->first].z;
+        message << " :";
+        for (std::vector<long>::const_iterator next = other->second.begin();
+             next != other->second.end(); ++next)
+          message << " " << *next;
+      }
+      ExecError(message.str());
+    }
 
   std::vector<long> loop;
   const long start = boundaryAdjacency.begin()->first;
@@ -1271,8 +1343,32 @@ inline std::vector<long> componentBoundaryLoop(
       ExecError("PdmtBuildDual3D: failed to order a merged dual face");
   } while (current != start);
 
-  if (loop.size() != boundaryAdjacency.size())
-    ExecError("PdmtBuildDual3D: a merged dual face contains multiple boundary loops");
+  if (loop.size() != boundaryAdjacency.size()) {
+    std::ostringstream message;
+    message << "PdmtBuildDual3D: a merged dual face contains multiple "
+            << "boundary loops while merging "
+            << (groupType ? "boundary cell/patch " : "cell interface ")
+            << groupFirst << "/" << groupSecond << " ("
+            << loop.size() << " of " << boundaryAdjacency.size()
+            << " boundary vertices in the first loop)";
+    std::set<long> inFirstLoop(loop.begin(), loop.end());
+    message << std::setprecision(17) << "\n  boundary vertices (id : x y z : neighbours : loop):";
+    for (std::map<long, std::vector<long> >::const_iterator other =
+             boundaryAdjacency.begin();
+         other != boundaryAdjacency.end(); ++other) {
+      message << "\n   " << other->first;
+      if (points)
+        message << " : " << (*points)[other->first].x << " "
+                << (*points)[other->first].y << " "
+                << (*points)[other->first].z;
+      message << " :";
+      for (std::vector<long>::const_iterator next = other->second.begin();
+           next != other->second.end(); ++next)
+        message << " " << *next;
+      message << " : " << (inFirstLoop.count(other->first) ? 1 : 2);
+    }
+    ExecError(message.str());
+  }
   return loop;
 }
 
@@ -1422,7 +1518,7 @@ inline void mergeTriangleFans(
          component != components.end(); ++component) {
       std::vector<long> loop = componentBoundaryLoop(
           *component, triangles, group->first[0],
-          group->first[1], group->first[2]);
+          group->first[1], group->first[2], &points);
       std::vector<long> simplified;
       for (std::vector<long>::const_iterator vertex = loop.begin(); vertex != loop.end(); ++vertex)
         if (!removablePoint[*vertex])
@@ -1487,6 +1583,56 @@ inline void mergeTriangleFans(
   }
 }
 
+// Fallback for circumcentric_dual: deterministic random perturbation of
+// the interior primal vertices. When the primal mesh has (nearly)
+// cospherical vertices, the restricted Voronoi diagram has degenerate
+// vertices and faces at the round-off level, and the tolerance-based
+// construction can fail. Moving the interior vertices by a tiny amount
+// removes these degeneracies; boundary vertices stay fixed, so the
+// domain and its boundary patches are unchanged.
+// Moves every non-fixed vertex of original by at most amplitude in each
+// coordinate and stores the result in sites. The amplitude is halved until
+// no tetrahedron changes orientation or becomes flat. Returns the
+// amplitude used, or 0 (with sites == original) if none worked.
+inline double perturbInteriorSites(
+    std::vector<Point> &sites, const std::vector<Point> &original,
+    const std::vector<char> &fixed,
+    const std::vector<std::array<long, 4> > &tets, double amplitude,
+    std::mt19937::result_type seed) {
+  std::vector<double> originalVolume(tets.size());
+  for (std::size_t tet = 0; tet < tets.size(); ++tet)
+    originalVolume[tet] = signedTetVolume6(
+        original[tets[tet][0]], original[tets[tet][1]],
+        original[tets[tet][2]], original[tets[tet][3]]);
+
+  for (int halving = 0; halving < 30 && amplitude > 0.0; ++halving) {
+    // Reuse the same samples when reducing the amplitude.
+    std::mt19937 generator(seed);
+    std::uniform_real_distribution<double> displacement(-1.0, 1.0);
+    sites = original;
+    for (std::size_t vertex = 0; vertex < fixed.size(); ++vertex) {
+      if (fixed[vertex])
+        continue;
+      sites[vertex].x += amplitude * displacement(generator);
+      sites[vertex].y += amplitude * displacement(generator);
+      sites[vertex].z += amplitude * displacement(generator);
+    }
+    bool valid = true;
+    for (std::size_t tet = 0; tet < tets.size() && valid; ++tet) {
+      const double volume = signedTetVolume6(
+          sites[tets[tet][0]], sites[tets[tet][1]],
+          sites[tets[tet][2]], sites[tets[tet][3]]);
+      valid = volume * originalVolume[tet] > 0.0 &&
+              std::abs(volume) >= 0.5 * std::abs(originalVolume[tet]);
+    }
+    if (valid)
+      return amplitude;
+    amplitude *= 0.5;
+  }
+  sites = original;
+  return 0.0;
+}
+
 } // namespace Pdmt3D
 
 #include "gmshFeatureEdges.hpp"
@@ -1498,7 +1644,7 @@ class pdmtBuildDual3D_Op : public E_F0mps {
 public:
   Expression mesh;
 
-  static const int n_name_param = 12;
+  static const int n_name_param = 14;
   static basicAC_F0::name_and_type name_param[];
   Expression nargs[n_name_param];
 
@@ -1522,7 +1668,9 @@ basicAC_F0::name_and_type pdmtBuildDual3D_Op::name_param[] = {
     {"mode", &typeid(std::string *)},
     {"medMeshName", &typeid(std::string *)},
     {"smoothIterations", &typeid(long)},
-    {"smoothRelaxation", &typeid(double)}};
+    {"smoothRelaxation", &typeid(double)},
+    {"meshPerturbationAttempts", &typeid(long)},
+    {"meshPerturbationFactor", &typeid(double)}};
 
 class pdmtBuildDual3D : public OneOperator {
 public:
@@ -1556,6 +1704,10 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
       nargs[10] ? GetAny<long>((*nargs[10])(stack)) : 0;
   const double smoothRelaxation =
       nargs[11] ? GetAny<double>((*nargs[11])(stack)) : 0.3;
+  const long meshPerturbationAttempts =
+      nargs[12] ? GetAny<long>((*nargs[12])(stack)) : 3;
+  const double meshPerturbationFactor =
+      nargs[13] ? GetAny<double>((*nargs[13])(stack)) : 1.e-4;
   if (nargs[6])
     meshFile = *GetAny<std::string *>((*nargs[6])(stack));
   if (nargs[7])
@@ -1577,6 +1729,10 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
     ExecError("PdmtBuildDual3D: smoothIterations must be non-negative");
   if (smoothRelaxation <= 0.0 || smoothRelaxation > 1.0)
     ExecError("PdmtBuildDual3D: smoothRelaxation must be in (0,1]");
+  if (meshPerturbationAttempts < 0)
+    ExecError("PdmtBuildDual3D: meshPerturbationAttempts must be non-negative");
+  if (!(meshPerturbationFactor > 0.0) || meshPerturbationFactor > 0.1)
+    ExecError("PdmtBuildDual3D: meshPerturbationFactor must be in (0,0.1]");
   const bool smoothDual = mode == "smooth_dual";
   const bool circumcentricDual = mode == "circumcentric_dual";
   if (circumcentricDual && smoothIterations > 0)
@@ -1653,6 +1809,28 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
   }
 
   if (circumcentricDual) {
+    // Data for the perturbation fallback (see perturbInteriorSites).
+    std::vector<char> fixedVertex(Th.nv, 0);
+    for (long boundary = 0; boundary < Th.nbe; ++boundary)
+      for (int vertex = 0; vertex < 3; ++vertex)
+        fixedVertex[Th(Th.be(boundary)[vertex])] = 1;
+    std::vector<std::array<long, 4> > tetVertices(Th.nt);
+    for (long tet = 0; tet < Th.nt; ++tet)
+      for (int vertex = 0; vertex < 4; ++vertex)
+        tetVertices[tet][vertex] = Th(Th[tet][vertex]);
+    double shortestEdge = std::numeric_limits<double>::max();
+    for (std::set<EdgeKey>::const_iterator edge = primalEdges.begin();
+         edge != primalEdges.end(); ++edge)
+      shortestEdge = std::min(shortestEdge, std::sqrt(squaredDistance(
+          pointList[(*edge)[0]], pointList[(*edge)[1]])));
+    const std::vector<Point> originalSites(pointList);
+    const bool hasInteriorVertices =
+        std::find(fixedVertex.begin(), fixedVertex.end(), 0) !=
+        fixedVertex.end();
+
+    // Builds the dual from the vertex positions in pointList; returns the
+    // number of polyhedra or throws through ExecError.
+    auto buildCircumcentricDual = [&]() -> long {
     std::map<FaceKey, long> boundaryLabel;
     std::vector<FaceKey> boundaryFacesById;
     std::map<FaceKey, long> boundaryFaceId;
@@ -2016,6 +2194,37 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
                 << " polygonal faces and " << compactPoints.size()
                 << " nodes" << std::endl;
     return static_cast<long>(Th.nv);
+    };
+
+    for (long attempt = 0;; ++attempt) {
+      std::string failure;
+      try {
+        return buildCircumcentricDual();
+      } catch (std::exception &error) {
+        if (attempt >= meshPerturbationAttempts || !hasInteriorVertices)
+          throw;
+        failure = error.what();
+      } catch (...) {
+        if (attempt >= meshPerturbationAttempts || !hasInteriorVertices)
+          throw;
+        failure = "unknown error";
+      }
+      failure = failure.substr(0, failure.find('\n'));
+      const double requested = meshPerturbationFactor * shortestEdge *
+                               std::ldexp(1.0, static_cast<int>(attempt));
+      const double used = perturbInteriorSites(
+          pointList, originalSites, fixedVertex, tetVertices, requested,
+          static_cast<std::mt19937::result_type>(attempt + 1));
+      std::cout << "PDMT 3D circumcentric_dual: attempt " << attempt + 1
+                << " failed (" << failure << ")" << std::endl;
+      if (used == 0.0)
+        ExecError("PdmtBuildDual3D: circumcentric_dual failed and the interior vertices could not be perturbed without inverting a tetrahedron");
+      std::cerr << "WARNING: PDMT 3D circumcentric_dual is retrying with "
+                << "input mesh perturbation. Interior vertices were moved by at most "
+                << used << " per coordinate (" << used / shortestEdge
+                << " x shortest edge, seed " << attempt + 1
+                << "). Boundary vertices stayed fixed." << std::endl;
+    }
   }
 
   std::vector<double> cellPreference;
