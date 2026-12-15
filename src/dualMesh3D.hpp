@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
+#include <iostream>
+#include <string>
 #include <limits>
 #include <iomanip>
 #include <map>
@@ -1579,6 +1582,64 @@ inline void mergeTriangleFans(
   }
 }
 
+// Fallback for circumcentric_dual: deterministic random perturbation of
+// the interior primal vertices. When the primal mesh has (nearly)
+// cospherical vertices, the restricted Voronoi diagram has degenerate
+// vertices and faces at the round-off level, and the tolerance-based
+// construction can fail. Moving the interior vertices by a tiny amount
+// removes these degeneracies; boundary vertices stay fixed, so the
+// domain and its boundary patches are unchanged.
+inline double jitterUnit(unsigned long long seed, unsigned long long index) {
+  // splitmix64: reproducible on every platform, unlike <random>
+  // distributions. Returns a value in [-1, 1).
+  unsigned long long z = seed * 0x9E3779B97F4A7C15ULL + index + 1ULL;
+  z += 0x9E3779B97F4A7C15ULL;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  z = z ^ (z >> 31);
+  return static_cast<double>(z >> 11) * (2.0 / 9007199254740992.0) - 1.0;
+}
+
+// Moves every non-fixed vertex of original by at most amplitude in each
+// coordinate and stores the result in sites. The amplitude is halved until
+// no tetrahedron changes orientation or becomes flat. Returns the
+// amplitude used, or 0 (with sites == original) if none worked.
+inline double perturbInteriorSites(
+    std::vector<Point> &sites, const std::vector<Point> &original,
+    const std::vector<char> &fixed,
+    const std::vector<std::array<long, 4> > &tets, double amplitude,
+    unsigned long long seed) {
+  std::vector<double> originalVolume(tets.size());
+  for (std::size_t tet = 0; tet < tets.size(); ++tet)
+    originalVolume[tet] = signedTetVolume6(
+        original[tets[tet][0]], original[tets[tet][1]],
+        original[tets[tet][2]], original[tets[tet][3]]);
+
+  for (int halving = 0; halving < 30 && amplitude > 0.0; ++halving) {
+    sites = original;
+    for (std::size_t vertex = 0; vertex < fixed.size(); ++vertex) {
+      if (fixed[vertex])
+        continue;
+      sites[vertex].x += amplitude * jitterUnit(seed, 3 * vertex);
+      sites[vertex].y += amplitude * jitterUnit(seed, 3 * vertex + 1);
+      sites[vertex].z += amplitude * jitterUnit(seed, 3 * vertex + 2);
+    }
+    bool valid = true;
+    for (std::size_t tet = 0; tet < tets.size() && valid; ++tet) {
+      const double volume = signedTetVolume6(
+          sites[tets[tet][0]], sites[tets[tet][1]],
+          sites[tets[tet][2]], sites[tets[tet][3]]);
+      valid = volume * originalVolume[tet] > 0.0 &&
+              std::abs(volume) >= 0.5 * std::abs(originalVolume[tet]);
+    }
+    if (valid)
+      return amplitude;
+    amplitude *= 0.5;
+  }
+  sites = original;
+  return 0.0;
+}
+
 } // namespace Pdmt3D
 
 #include "gmshFeatureEdges.hpp"
@@ -1590,7 +1651,7 @@ class pdmtBuildDual3D_Op : public E_F0mps {
 public:
   Expression mesh;
 
-  static const int n_name_param = 12;
+  static const int n_name_param = 14;
   static basicAC_F0::name_and_type name_param[];
   Expression nargs[n_name_param];
 
@@ -1614,7 +1675,9 @@ basicAC_F0::name_and_type pdmtBuildDual3D_Op::name_param[] = {
     {"mode", &typeid(std::string *)},
     {"medMeshName", &typeid(std::string *)},
     {"smoothIterations", &typeid(long)},
-    {"smoothRelaxation", &typeid(double)}};
+    {"smoothRelaxation", &typeid(double)},
+    {"jitterAttempts", &typeid(long)},
+    {"jitterAmplitude", &typeid(double)}};
 
 class pdmtBuildDual3D : public OneOperator {
 public:
@@ -1648,6 +1711,10 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
       nargs[10] ? GetAny<long>((*nargs[10])(stack)) : 0;
   const double smoothRelaxation =
       nargs[11] ? GetAny<double>((*nargs[11])(stack)) : 0.3;
+  const long jitterAttempts =
+      nargs[12] ? GetAny<long>((*nargs[12])(stack)) : 3;
+  const double jitterAmplitude =
+      nargs[13] ? GetAny<double>((*nargs[13])(stack)) : 1.e-4;
   if (nargs[6])
     meshFile = *GetAny<std::string *>((*nargs[6])(stack));
   if (nargs[7])
@@ -1669,6 +1736,10 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
     ExecError("PdmtBuildDual3D: smoothIterations must be non-negative");
   if (smoothRelaxation <= 0.0 || smoothRelaxation > 1.0)
     ExecError("PdmtBuildDual3D: smoothRelaxation must be in (0,1]");
+  if (jitterAttempts < 0)
+    ExecError("PdmtBuildDual3D: jitterAttempts must be non-negative");
+  if (!(jitterAmplitude > 0.0) || jitterAmplitude > 0.1)
+    ExecError("PdmtBuildDual3D: jitterAmplitude must be in (0,0.1]");
   const bool smoothDual = mode == "smooth_dual";
   const bool circumcentricDual = mode == "circumcentric_dual";
   if (circumcentricDual && smoothIterations > 0)
@@ -1745,6 +1816,28 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
   }
 
   if (circumcentricDual) {
+    // Data for the perturbation fallback (see perturbInteriorSites).
+    std::vector<char> fixedVertex(Th.nv, 0);
+    for (long boundary = 0; boundary < Th.nbe; ++boundary)
+      for (int vertex = 0; vertex < 3; ++vertex)
+        fixedVertex[Th(Th.be(boundary)[vertex])] = 1;
+    std::vector<std::array<long, 4> > tetVertices(Th.nt);
+    for (long tet = 0; tet < Th.nt; ++tet)
+      for (int vertex = 0; vertex < 4; ++vertex)
+        tetVertices[tet][vertex] = Th(Th[tet][vertex]);
+    double shortestEdge = std::numeric_limits<double>::max();
+    for (std::set<EdgeKey>::const_iterator edge = primalEdges.begin();
+         edge != primalEdges.end(); ++edge)
+      shortestEdge = std::min(shortestEdge, std::sqrt(squaredDistance(
+          pointList[(*edge)[0]], pointList[(*edge)[1]])));
+    const std::vector<Point> originalSites(pointList);
+    const bool canJitter =
+        std::find(fixedVertex.begin(), fixedVertex.end(), 0) !=
+        fixedVertex.end();
+
+    // Builds the dual from the vertex positions in pointList; returns the
+    // number of polyhedra or throws through ExecError.
+    auto buildCircumcentricDual = [&]() -> long {
     std::map<FaceKey, long> boundaryLabel;
     std::vector<FaceKey> boundaryFacesById;
     std::map<FaceKey, long> boundaryFaceId;
@@ -2108,6 +2201,37 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
                 << " polygonal faces and " << compactPoints.size()
                 << " nodes" << std::endl;
     return static_cast<long>(Th.nv);
+    };
+
+    for (long attempt = 0;; ++attempt) {
+      std::string failure;
+      try {
+        return buildCircumcentricDual();
+      } catch (std::exception &error) {
+        if (attempt >= jitterAttempts || !canJitter)
+          throw;
+        failure = error.what();
+      } catch (...) {
+        if (attempt >= jitterAttempts || !canJitter)
+          throw;
+        failure = "unknown error";
+      }
+      failure = failure.substr(0, failure.find('\n'));
+      const double requested =
+          jitterAmplitude * shortestEdge * std::ldexp(1.0, static_cast<int>(attempt));
+      const double used = perturbInteriorSites(
+          pointList, originalSites, fixedVertex, tetVertices, requested,
+          static_cast<unsigned long long>(attempt + 1));
+      std::cout << "PDMT 3D circumcentric_dual: attempt " << attempt + 1
+                << " failed (" << failure << ")" << std::endl;
+      if (used == 0.0)
+        ExecError("PdmtBuildDual3D: circumcentric_dual failed and the interior vertices could not be perturbed without inverting a tetrahedron");
+      std::cout << "PDMT 3D circumcentric_dual: retrying with the interior "
+                << "primal vertices moved by at most " << used
+                << " per coordinate (" << used / shortestEdge
+                << " x shortest edge, seed " << attempt + 1
+                << "); boundary vertices are unchanged" << std::endl;
+    }
   }
 
   std::vector<double> cellPreference;

@@ -43,6 +43,13 @@ int PdmtHelp()
                          defaults: smooth_dual for 2D/3D, subdivided_dual for 3S
   --smooth_iterations: Boundary-aware area/volume passes in 2D/3D/3S (default: 0)
   --smooth_relaxation: 2D/3D/3S balancing relaxation in (0,1] (default: 0.3)
+  --jitter_attempts  : 3D circumcentric_dual only: if the construction fails,
+                       retry up to N times with the interior vertices moved
+                       slightly at random; 0 disables (default: 3)
+  --jitter_amplitude : 3D circumcentric_dual only: first retry moves each
+                       interior vertex by at most this fraction of the
+                       shortest edge per coordinate, doubled at each new
+                       retry (default: 1e-4)
   --out_mesh         : Provide name for saved mesh
                          accepts: .med, .vtu, .vtk, .typ2
   --square_mesh_size : Provide mesh size for square mesh
