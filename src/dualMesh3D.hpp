@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <string>
@@ -20,6 +22,8 @@
 #include <map>
 #include <random>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <sstream>
 #include <vector>
 
@@ -436,7 +440,11 @@ class PointKdTree {
     const Node &entry = nodes_[node];
     const double candidateSquaredDistance =
         squaredDistance(query, points_[entry.point]);
-    if (candidateSquaredDistance < bestSquaredDistance) {
+    // Among sites at exactly the same distance, keep the smallest index,
+    // so that the result does not depend on the shape of the tree.
+    if (candidateSquaredDistance < bestSquaredDistance ||
+        (candidateSquaredDistance == bestSquaredDistance &&
+         entry.point < bestPoint)) {
       bestSquaredDistance = candidateSquaredDistance;
       bestPoint = entry.point;
     }
@@ -1053,33 +1061,87 @@ inline bool restrictedPolyhedronHasVolume(
 
 typedef std::array<long long, 3> QuantizedPointKey;
 
+// Hash for the point buckets. Only lookups are made in these containers,
+// never ordered traversals, so the result does not depend on the hash.
+template <class Array>
+struct ArrayHash {
+  std::size_t operator()(const Array &values) const {
+    std::size_t hash = 1469598103934665603ULL;
+    for (std::size_t k = 0; k < values.size(); ++k) {
+      hash ^= static_cast<std::size_t>(values[k]) + 0x9e3779b97f4a7c15ULL +
+              (hash << 6) + (hash >> 2);
+    }
+    return hash;
+  }
+};
+typedef std::unordered_map<QuantizedPointKey, std::vector<long>,
+                           ArrayHash<QuantizedPointKey> >
+    PointBuckets;
+
+inline long floorDivideByTwo(long long value) {
+  return static_cast<long>(value >= 0 ? value / 2 : -((-value + 1) / 2));
+}
+
+// Returns an existing point within tolerance of point, or adds it. Points
+// are binned in cells of size tolerance; among existing points within
+// tolerance, the one returned is the first met when scanning the 27
+// neighbouring cells in (dx, dy, dz) order, then by index. The buckets
+// group 2x2x2 cells, so at most 8 lookups are needed instead of 27.
 inline long findOrAddRestrictedPoint(
     const Point &point, double tolerance,
     std::vector<Point> &points,
-    std::map<QuantizedPointKey, std::vector<long> > &buckets) {
-  QuantizedPointKey centre = {{
+    PointBuckets &buckets) {
+  const QuantizedPointKey centre = {{
       static_cast<long long>(std::floor(point.x / tolerance)),
       static_cast<long long>(std::floor(point.y / tolerance)),
       static_cast<long long>(std::floor(point.z / tolerance))}};
   const double toleranceSquared = tolerance * tolerance;
-  for (int dx = -1; dx <= 1; ++dx)
-    for (int dy = -1; dy <= 1; ++dy)
-      for (int dz = -1; dz <= 1; ++dz) {
-        QuantizedPointKey key = {{
-            centre[0] + dx, centre[1] + dy, centre[2] + dz}};
-        std::map<QuantizedPointKey, std::vector<long> >::const_iterator bucket =
-            buckets.find(key);
+  long best = -1;
+  int bestRank = 27;
+  long long low[3], high[3];
+  for (int axis = 0; axis < 3; ++axis) {
+    low[axis] = floorDivideByTwo(centre[axis] - 1);
+    high[axis] = floorDivideByTwo(centre[axis] + 1);
+  }
+  QuantizedPointKey key;
+  for (key[0] = low[0]; key[0] <= high[0]; ++key[0])
+    for (key[1] = low[1]; key[1] <= high[1]; ++key[1])
+      for (key[2] = low[2]; key[2] <= high[2]; ++key[2]) {
+        PointBuckets::const_iterator bucket = buckets.find(key);
         if (bucket == buckets.end())
           continue;
         for (std::vector<long>::const_iterator candidate =
                  bucket->second.begin();
-             candidate != bucket->second.end(); ++candidate)
-          if (squaredDistance(points[*candidate], point) <= toleranceSquared)
-            return *candidate;
+             candidate != bucket->second.end(); ++candidate) {
+          const Point &other = points[*candidate];
+          const long long cell[3] = {
+              static_cast<long long>(std::floor(other.x / tolerance)),
+              static_cast<long long>(std::floor(other.y / tolerance)),
+              static_cast<long long>(std::floor(other.z / tolerance))};
+          int rank = 0;
+          bool neighbour = true;
+          for (int axis = 0; axis < 3; ++axis) {
+            const long long offset = cell[axis] - centre[axis];
+            neighbour = neighbour && offset >= -1 && offset <= 1;
+            rank = 3 * rank + static_cast<int>(offset + 1);
+          }
+          if (!neighbour || rank > bestRank ||
+              (rank == bestRank && *candidate > best))
+            continue;
+          if (squaredDistance(other, point) <= toleranceSquared) {
+            best = *candidate;
+            bestRank = rank;
+          }
+        }
       }
+  if (best >= 0)
+    return best;
   const long id = static_cast<long>(points.size());
   points.push_back(point);
-  buckets[centre].push_back(id);
+  const QuantizedPointKey group = {{floorDivideByTwo(centre[0]),
+                                    floorDivideByTwo(centre[1]),
+                                    floorDivideByTwo(centre[2])}};
+  buckets[group].push_back(id);
   return id;
 }
 
@@ -1268,6 +1330,14 @@ inline std::vector<std::vector<long> > connectedTriangleComponents(
     }
   }
   return components;
+}
+
+// Cells involved in the dual face being built when an error is raised
+// (empty when unknown). The circumcentric perturbation fallback reads it to
+// perturb only the vertices around the failure.
+inline std::vector<long> &dualFailureCells() {
+  static std::vector<long> cells;
+  return cells;
 }
 
 inline std::vector<long> componentBoundaryLoop(
@@ -1514,6 +1584,9 @@ inline void mergeTriangleFans(
         group->first[0] ? boundarySplitEdges : noSplitEdges,
         forcedMergeEdges,
         splitNonCoplanar, onlyForcedMerges);
+    dualFailureCells().assign(1, group->first[1]);
+    if (!group->first[0])
+      dualFailureCells().push_back(group->first[2]);
     for (std::vector<std::vector<long> >::const_iterator component = components.begin();
          component != components.end(); ++component) {
       std::vector<long> loop = componentBoundaryLoop(
@@ -1581,6 +1654,7 @@ inline void mergeTriangleFans(
         polygonCells[group->first[2]].push_back(-(newFace + 1));
     }
   }
+  dualFailureCells().clear();
 }
 
 // Fallback for circumcentric_dual: deterministic random perturbation of
@@ -1633,6 +1707,48 @@ inline double perturbInteriorSites(
   return 0.0;
 }
 
+// Local variant of perturbInteriorSites: moves only the vertices listed in
+// selected, from their original positions, and checks only the given
+// tetrahedra (those incident to the selected vertices). Other vertices keep
+// their current position in sites. Returns the amplitude used, or 0 (with
+// the selected vertices back at their original positions) if none worked.
+inline double perturbSelectedSites(
+    std::vector<Point> &sites, const std::vector<Point> &original,
+    const std::vector<long> &selected,
+    const std::vector<std::array<long, 4> > &tets, double amplitude,
+    std::mt19937::result_type seed) {
+  std::vector<double> originalVolume(tets.size());
+  for (std::size_t tet = 0; tet < tets.size(); ++tet)
+    originalVolume[tet] = signedTetVolume6(
+        original[tets[tet][0]], original[tets[tet][1]],
+        original[tets[tet][2]], original[tets[tet][3]]);
+  for (int halving = 0; halving < 30 && amplitude > 0.0; ++halving) {
+    std::mt19937 generator(seed);
+    std::uniform_real_distribution<double> displacement(-1.0, 1.0);
+    for (std::size_t k = 0; k < selected.size(); ++k) {
+      const long vertex = selected[k];
+      sites[vertex] = original[vertex];
+      sites[vertex].x += amplitude * displacement(generator);
+      sites[vertex].y += amplitude * displacement(generator);
+      sites[vertex].z += amplitude * displacement(generator);
+    }
+    bool valid = true;
+    for (std::size_t tet = 0; tet < tets.size() && valid; ++tet) {
+      const double volume = signedTetVolume6(
+          sites[tets[tet][0]], sites[tets[tet][1]],
+          sites[tets[tet][2]], sites[tets[tet][3]]);
+      valid = volume * originalVolume[tet] > 0.0 &&
+              std::abs(volume) >= 0.5 * std::abs(originalVolume[tet]);
+    }
+    if (valid)
+      return amplitude;
+    amplitude *= 0.5;
+  }
+  for (std::size_t k = 0; k < selected.size(); ++k)
+    sites[selected[k]] = original[selected[k]];
+  return 0.0;
+}
+
 } // namespace Pdmt3D
 
 #include "gmshFeatureEdges.hpp"
@@ -1644,7 +1760,7 @@ class pdmtBuildDual3D_Op : public E_F0mps {
 public:
   Expression mesh;
 
-  static const int n_name_param = 14;
+  static const int n_name_param = 15;
   static basicAC_F0::name_and_type name_param[];
   Expression nargs[n_name_param];
 
@@ -1670,7 +1786,8 @@ basicAC_F0::name_and_type pdmtBuildDual3D_Op::name_param[] = {
     {"smoothIterations", &typeid(long)},
     {"smoothRelaxation", &typeid(double)},
     {"meshPerturbationAttempts", &typeid(long)},
-    {"meshPerturbationFactor", &typeid(double)}};
+    {"meshPerturbationFactor", &typeid(double)},
+    {"meshPerturbationScope", &typeid(std::string *)}};
 
 class pdmtBuildDual3D : public OneOperator {
 public:
@@ -1716,6 +1833,9 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
     mode = *GetAny<std::string *>((*nargs[8])(stack));
   if (nargs[9])
     medMeshName = *GetAny<std::string *>((*nargs[9])(stack));
+  std::string meshPerturbationScope = "local";
+  if (nargs[14])
+    meshPerturbationScope = *GetAny<std::string *>((*nargs[14])(stack));
 
   const Mesh3 &Th = *pTh;
   if (Th.nt == 0 || Th.nv == 0)
@@ -1733,6 +1853,8 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
     ExecError("PdmtBuildDual3D: meshPerturbationAttempts must be non-negative");
   if (!(meshPerturbationFactor > 0.0) || meshPerturbationFactor > 0.1)
     ExecError("PdmtBuildDual3D: meshPerturbationFactor must be in (0,0.1]");
+  if (meshPerturbationScope != "local" && meshPerturbationScope != "global")
+    ExecError("PdmtBuildDual3D: meshPerturbationScope must be local or global");
   const bool smoothDual = mode == "smooth_dual";
   const bool circumcentricDual = mode == "circumcentric_dual";
   if (circumcentricDual && smoothIterations > 0)
@@ -1828,6 +1950,52 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
         std::find(fixedVertex.begin(), fixedVertex.end(), 0) !=
         fixedVertex.end();
 
+    // Cache of the expensive per-vertex restricted Voronoi clipping. After a
+    // local perturbation, only the cells that can have changed are
+    // recomputed; the cheap global steps (point merging, face merging,
+    // conforming) are replayed in vertex order, so the result is the same
+    // as a full rebuild from the perturbed vertices.
+    struct RawDualFace {
+      bool boundary;
+      long label, patch, neighbour;
+      std::vector<Point> vertices;
+    };
+    struct VertexCache {
+      bool valid;
+      std::vector<RawDualFace> faces;
+      // Sites whose bisector was applied or that a query returned.
+      std::vector<long> dependencies;
+      // Nearest-site queries as balls (point, distance to the nearest
+      // site): a moved site changes a query only if it enters its ball.
+      std::vector<std::array<float, 4> > queries;
+      Bounds queryBounds;
+      Bounds cellBounds;
+    };
+    std::vector<VertexCache> vertexCache(Th.nv);
+    for (long vertex = 0; vertex < Th.nv; ++vertex)
+      vertexCache[vertex].valid = false;
+    Bounds cachedExtent = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    long recomputedVertices = 0;
+    // Last built dual, kept to compare an incremental rebuild with a full
+    // one (PDMT_CHECK_INCREMENTAL_REBUILD).
+    struct BuiltDual {
+      std::vector<Point> points;
+      std::vector<std::vector<long> > faces, cells;
+      std::vector<long> faceLabels;
+      bool operator==(const BuiltDual &other) const {
+        if (points.size() != other.points.size())
+          return false;
+        for (std::size_t k = 0; k < points.size(); ++k)
+          if (points[k].x != other.points[k].x ||
+              points[k].y != other.points[k].y ||
+              points[k].z != other.points[k].z)
+            return false;
+        return faces == other.faces && cells == other.cells &&
+               faceLabels == other.faceLabels;
+      }
+    };
+    BuiltDual lastDual;
+
     // Builds the dual from the vertex positions in pointList; returns the
     // number of polyhedra or throws through ExecError.
     auto buildCircumcentricDual = [&]() -> long {
@@ -1907,14 +2075,23 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
         domainScale * 1.e-12,
         64.0 * std::numeric_limits<double>::epsilon());
     const double distanceTolerance = domainScale * 1.e-12;
+    if (minimum.x != cachedExtent.minimum.x || minimum.y != cachedExtent.minimum.y ||
+        minimum.z != cachedExtent.minimum.z || maximum.x != cachedExtent.maximum.x ||
+        maximum.y != cachedExtent.maximum.y || maximum.z != cachedExtent.maximum.z) {
+      for (long vertex = 0; vertex < Th.nv; ++vertex)
+        vertexCache[vertex].valid = false;
+      cachedExtent.minimum = minimum;
+      cachedExtent.maximum = maximum;
+    }
 
     std::vector<Point> restrictedPoints;
-    std::map<QuantizedPointKey, std::vector<long> > pointBuckets;
+    PointBuckets pointBuckets;
     std::vector<std::array<long, 3> > restrictedTriangles;
     std::vector<long> restrictedTriangleLabels;
     std::vector<long> restrictedTrianglePatches;
     std::vector<std::vector<long> > restrictedCellFaces(Th.nv);
-    std::set<std::array<long, 5> > restrictedInterfaceTriangles;
+    std::unordered_set<std::array<long, 5>, ArrayHash<std::array<long, 5> > >
+        restrictedInterfaceTriangles;
 
     Point boxMinimum = {
         minimum.x - domainScale, minimum.y - domainScale,
@@ -1936,7 +2113,16 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
     }
     const TetBoundsTree tetTree(tetBounds);
     std::vector<long> candidates;
+    recomputedVertices = 0;
     for (long seed = 0; seed < Th.nv; ++seed) {
+      VertexCache &cache = vertexCache[seed];
+      if (cache.valid)
+        continue;
+      ++recomputedVertices;
+      cache.faces.clear();
+      cache.dependencies.clear();
+      cache.queries.clear();
+      std::set<long> returnedSites;
       RestrictedPolyhedron globalCell =
           makeRestrictedBoundingBox(boxMinimum, boxMaximum);
       std::set<long> appliedConstraints;
@@ -1975,6 +2161,12 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
           double nearestSquaredDistance = 0.0;
           const long nearestSite =
               siteTree.nearest(candidate, nearestSquaredDistance);
+          returnedSites.insert(nearestSite);
+          const std::array<float, 4> query = {{
+              static_cast<float>(candidate.x), static_cast<float>(candidate.y),
+              static_cast<float>(candidate.z),
+              static_cast<float>(std::sqrt(nearestSquaredDistance))}};
+          cache.queries.push_back(query);
           if (nearestSite == seed ||
               appliedConstraints.find(nearestSite) !=
                   appliedConstraints.end())
@@ -1999,8 +2191,24 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
             globalCell, normal, offset, missingSite,
             norm(normal) * distanceTolerance);
       }
-      if (!restrictedPolyhedronHasVolume(globalCell, distanceTolerance))
+      if (!restrictedPolyhedronHasVolume(globalCell, distanceTolerance)) {
+        dualFailureCells().assign(1, seed);
         ExecError("PdmtBuildDual3D: a primal vertex has an empty Voronoi cell");
+      }
+      returnedSites.insert(appliedConstraints.begin(),
+                           appliedConstraints.end());
+      cache.dependencies.assign(returnedSites.begin(), returnedSites.end());
+      for (std::size_t k = 0; k < cache.queries.size(); ++k) {
+        const std::array<float, 4> &query = cache.queries[k];
+        const Point lower = {query[0] - query[3], query[1] - query[3],
+                             query[2] - query[3]};
+        const Point upper = {query[0] + query[3], query[1] + query[3],
+                             query[2] + query[3]};
+        if (k == 0)
+          cache.queryBounds.minimum = cache.queryBounds.maximum = lower;
+        cache.queryBounds.include(lower);
+        cache.queryBounds.include(upper);
+      }
 
       // Intersect every candidate tetrahedron. In a nonconvex domain, the
       // restricted cell can have pieces disconnected from the seed's star.
@@ -2008,6 +2216,7 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
       for (const RestrictedFace &face : globalCell.faces)
         for (long vertex : face.vertices)
           cellBounds.include(globalCell.points[vertex]);
+      cache.cellBounds = cellBounds;
       candidates.clear();
       tetTree.collect(cellBounds, distanceTolerance, candidates);
       std::sort(candidates.begin(), candidates.end());
@@ -2059,22 +2268,53 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
             ExecError("PdmtBuildDual3D: the artificial Voronoi bounding box intersects the domain");
           }
 
-          std::vector<long> globalVertices;
-          globalVertices.reserve(face->vertices.size());
-          Point faceCentroid = {0.0, 0.0, 0.0};
+          RawDualFace raw;
+          raw.boundary = boundaryFace;
+          raw.label = label;
+          raw.patch = boundaryFace ? boundaryPatch[face->primalFace] : 0;
+          raw.neighbour = neighbour;
+          raw.vertices.reserve(face->vertices.size());
           for (std::vector<long>::const_iterator localVertex =
                    face->vertices.begin();
-               localVertex != face->vertices.end(); ++localVertex) {
-            const Point &point = clipped.points[*localVertex];
+               localVertex != face->vertices.end(); ++localVertex)
+            raw.vertices.push_back(clipped.points[*localVertex]);
+          cache.faces.push_back(RawDualFace());
+          cache.faces.back().boundary = raw.boundary;
+          cache.faces.back().label = raw.label;
+          cache.faces.back().patch = raw.patch;
+          cache.faces.back().neighbour = raw.neighbour;
+          cache.faces.back().vertices.swap(raw.vertices);
+        }
+      }
+      cache.valid = true;
+    }
+
+    // Replay, in vertex order, what used to be done with each face as soon
+    // as it was clipped: merge its points, triangulate it from its centroid
+    // and deduplicate interface triangles.
+    for (long seed = 0; seed < Th.nv; ++seed) {
+      const std::vector<RawDualFace> &rawFaces = vertexCache[seed].faces;
+      for (std::vector<RawDualFace>::const_iterator rawFace = rawFaces.begin();
+           rawFace != rawFaces.end(); ++rawFace) {
+        {
+          const RawDualFace &raw = *rawFace;
+          const bool boundaryFace = raw.boundary;
+          const long label = raw.label;
+          const long neighbour = raw.neighbour;
+          std::vector<long> globalVertices;
+          globalVertices.reserve(raw.vertices.size());
+          Point faceCentroid = {0.0, 0.0, 0.0};
+          for (std::vector<Point>::const_iterator point = raw.vertices.begin();
+               point != raw.vertices.end(); ++point) {
             globalVertices.push_back(findOrAddRestrictedPoint(
-                point, pointTolerance, restrictedPoints, pointBuckets));
-            faceCentroid = add(faceCentroid, point);
+                *point, pointTolerance, restrictedPoints, pointBuckets));
+            faceCentroid = add(faceCentroid, *point);
           }
           removeRepeatedPolygonVertices(globalVertices);
           if (globalVertices.size() < 3)
             continue;
           faceCentroid = scale(
-              faceCentroid, 1.0 / face->vertices.size());
+              faceCentroid, 1.0 / raw.vertices.size());
           const long centroid = findOrAddRestrictedPoint(
               faceCentroid, pointTolerance, restrictedPoints, pointBuckets);
 
@@ -2108,8 +2348,7 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
             restrictedTriangles.push_back(
                 std::array<long, 3>{{centroid, a, b}});
             restrictedTriangleLabels.push_back(label);
-            restrictedTrianglePatches.push_back(
-                boundaryFace ? boundaryPatch[face->primalFace] : 0);
+            restrictedTrianglePatches.push_back(raw.patch);
             restrictedCellFaces[seed].push_back(triangle + 1);
             if (!boundaryFace)
               restrictedCellFaces[neighbour].push_back(-(triangle + 1));
@@ -2155,6 +2394,11 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
            vertexId != face->end(); ++vertexId)
         *vertexId = oldToNew[*vertexId];
 
+    lastDual.points = compactPoints;
+    lastDual.faces = polygonFaces;
+    lastDual.cells = polygonCellFaces;
+    lastDual.faceLabels = polygonFaceLabels;
+
     nodes->resize(static_cast<long>(compactPoints.size()), 3);
     for (long point = 0; point < static_cast<long>(compactPoints.size());
          ++point) {
@@ -2196,34 +2440,225 @@ AnyType pdmtBuildDual3D_Op::operator()(Stack stack) const {
     return static_cast<long>(Th.nv);
     };
 
+    // Vertex -> incident tetrahedra, for local perturbations.
+    double siteScale = 0.0;
+    {
+      Bounds extent = {originalSites[0], originalSites[0]};
+      for (long vertex = 1; vertex < Th.nv; ++vertex)
+        extent.include(originalSites[vertex]);
+      siteScale = norm(Pdmt3D::minus(extent.maximum, extent.minimum));
+    }
+    std::vector<std::vector<long> > vertexTets(Th.nv);
+    for (long tet = 0; tet < Th.nt; ++tet)
+      for (int local = 0; local < 4; ++local)
+        vertexTets[tetVertices[tet][local]].push_back(tet);
+
+    // Marks the cached cells that a move of the given vertices can change:
+    // the moved cells, cells that used a moved vertex as a Voronoi
+    // neighbour, cells whose missing-site queries could now return a moved
+    // vertex, and cells clipped by a tetrahedron that moved.
+    auto invalidateCells = [&](const std::vector<long> &moved,
+                               const std::vector<Point> &before) {
+      std::vector<char> isMoved(Th.nv, 0);
+      for (std::size_t k = 0; k < moved.size(); ++k)
+        isMoved[moved[k]] = 1;
+      std::vector<Bounds> movedBounds;
+      std::vector<char> tetSeen(Th.nt, 0);
+      for (std::size_t k = 0; k < moved.size(); ++k)
+        for (std::size_t t = 0; t < vertexTets[moved[k]].size(); ++t) {
+          const long tet = vertexTets[moved[k]][t];
+          if (tetSeen[tet])
+            continue;
+          tetSeen[tet] = 1;
+          for (int version = 0; version < 2; ++version) {
+            const std::vector<Point> &position =
+                version ? pointList : before;
+            Bounds bounds = {position[tetVertices[tet][0]],
+                             position[tetVertices[tet][0]]};
+            for (int local = 1; local < 4; ++local)
+              bounds.include(position[tetVertices[tet][local]]);
+            movedBounds.push_back(bounds);
+          }
+        }
+      const double margin = siteScale * 1.e-6;
+      for (long seed = 0; seed < Th.nv; ++seed) {
+        VertexCache &cache = vertexCache[seed];
+        if (!cache.valid)
+          continue;
+        bool affected = isMoved[seed] != 0;
+        for (std::size_t k = 0; !affected && k < cache.dependencies.size(); ++k)
+          affected = isMoved[cache.dependencies[k]] != 0;
+        for (std::size_t k = 0; !affected && k < moved.size(); ++k) {
+          const Point &site = pointList[moved[k]];
+          const Bounds siteBounds = {site, site};
+          if (cache.queries.empty() ||
+              !cache.queryBounds.overlaps(siteBounds, margin))
+            continue;
+          for (std::size_t q = 0; !affected && q < cache.queries.size(); ++q) {
+            const std::array<float, 4> &query = cache.queries[q];
+            const Point center = {query[0], query[1], query[2]};
+            const double reach = query[3] + margin;
+            affected = squaredDistance(site, center) <= reach * reach;
+          }
+        }
+        for (std::size_t k = 0; !affected && k < movedBounds.size(); ++k)
+          affected = cache.cellBounds.overlaps(movedBounds[k], margin);
+        if (affected)
+          cache.valid = false;
+      }
+    };
+
+    std::vector<long> localAttempts(Th.nv, 0);
+    long totalRecomputed = 0;
+    typedef std::chrono::steady_clock Clock;
+    const Clock::time_point dualStart = Clock::now();
+    // Prints the wall time of one attempt, the cells it recomputed and the
+    // time spent since the first attempt started.
+    auto reportAttemptTime = [&](long attempt, Clock::time_point start,
+                                 const std::string &failure) {
+      const Clock::time_point end = Clock::now();
+      std::cout << "PDMT 3D circumcentric_dual: attempt " << attempt + 1
+                << (failure.empty() ? " succeeded" : " failed") << " in "
+                << std::chrono::duration<double>(end - start).count()
+                << " s (" << recomputedVertices << " of " << Th.nv
+                << " cells recomputed, "
+                << std::chrono::duration<double>(end - dualStart).count()
+                << " s since the first attempt)";
+      if (!failure.empty())
+        std::cout << ": " << failure.substr(0, failure.find('\n'));
+      std::cout << std::endl;
+    };
     for (long attempt = 0;; ++attempt) {
       std::string failure;
+      std::vector<long> failureCells;
+      dualFailureCells().clear();
+      long result = -1;
+      const Clock::time_point attemptStart = Clock::now();
       try {
-        return buildCircumcentricDual();
+        result = buildCircumcentricDual();
       } catch (std::exception &error) {
-        if (attempt >= meshPerturbationAttempts || !hasInteriorVertices)
-          throw;
         failure = error.what();
-      } catch (...) {
+        reportAttemptTime(attempt, attemptStart, failure);
         if (attempt >= meshPerturbationAttempts || !hasInteriorVertices)
           throw;
+        failureCells = dualFailureCells();
+      } catch (...) {
         failure = "unknown error";
+        reportAttemptTime(attempt, attemptStart, failure);
+        if (attempt >= meshPerturbationAttempts || !hasInteriorVertices)
+          throw;
       }
-      failure = failure.substr(0, failure.find('\n'));
-      const double requested = meshPerturbationFactor * shortestEdge *
-                               std::ldexp(1.0, static_cast<int>(attempt));
-      const double used = perturbInteriorSites(
-          pointList, originalSites, fixedVertex, tetVertices, requested,
-          static_cast<std::mt19937::result_type>(attempt + 1));
-      std::cout << "PDMT 3D circumcentric_dual: attempt " << attempt + 1
-                << " failed (" << failure << ")" << std::endl;
-      if (used == 0.0)
-        ExecError("PdmtBuildDual3D: circumcentric_dual failed and the interior vertices could not be perturbed without inverting a tetrahedron");
-      std::cerr << "WARNING: PDMT 3D circumcentric_dual is retrying with "
-                << "input mesh perturbation. Interior vertices were moved by at most "
-                << used << " per coordinate (" << used / shortestEdge
-                << " x shortest edge, seed " << attempt + 1
-                << "). Boundary vertices stayed fixed." << std::endl;
+      if (result >= 0) {
+        reportAttemptTime(attempt, attemptStart, std::string());
+        if (attempt > 0)
+          std::cout << "PDMT 3D circumcentric_dual: " << totalRecomputed
+                    << " of " << Th.nv << " cells recomputed after the first "
+                    << "attempt" << std::endl;
+        if (attempt > 0 && std::getenv("PDMT_CHECK_INCREMENTAL_REBUILD")) {
+          // Test hook: rebuild everything from the final vertex positions
+          // and require exactly the same dual.
+          const BuiltDual incremental = lastDual;
+          for (long vertex = 0; vertex < Th.nv; ++vertex)
+            vertexCache[vertex].valid = false;
+          buildCircumcentricDual();
+          if (!(lastDual == incremental))
+            ExecError("PdmtBuildDual3D: the incremental circumcentric_dual rebuild differs from a full rebuild");
+          std::cout << "PDMT 3D circumcentric_dual: incremental rebuild is "
+                    << "identical to a full rebuild" << std::endl;
+        }
+        return result;
+      }
+      const std::vector<Point> before(pointList);
+      const std::mt19937::result_type seed =
+          static_cast<std::mt19937::result_type>(attempt + 1);
+
+      // Local perturbation: interior vertices within two edge rings of
+      // the cells involved in the failure.
+      bool perturbed = false;
+      if (meshPerturbationScope == "local" && !failureCells.empty()) {
+        std::set<long> region(failureCells.begin(), failureCells.end());
+        std::vector<long> selected;
+        for (int ring = 0; ring < 4; ++ring) {
+          std::set<long> grown(region);
+          for (std::set<long>::const_iterator vertex = region.begin();
+               vertex != region.end(); ++vertex)
+            grown.insert(primalNeighbours[*vertex].begin(),
+                         primalNeighbours[*vertex].end());
+          region.swap(grown);
+          if (ring < 1)
+            continue;
+          selected.clear();
+          for (std::set<long>::const_iterator vertex = region.begin();
+               vertex != region.end(); ++vertex)
+            if (!fixedVertex[*vertex])
+              selected.push_back(*vertex);
+          if (!selected.empty())
+            break;
+        }
+        long level = 0;
+        for (std::size_t k = 0; k < failureCells.size(); ++k)
+          level = std::max(level, localAttempts[failureCells[k]]);
+        if (!selected.empty() && level < meshPerturbationAttempts) {
+          std::vector<long> tets;
+          std::vector<char> tetSeen(Th.nt, 0);
+          double localShortestEdge = std::numeric_limits<double>::max();
+          for (std::size_t k = 0; k < selected.size(); ++k)
+            for (std::size_t t = 0; t < vertexTets[selected[k]].size(); ++t) {
+              const long tet = vertexTets[selected[k]][t];
+              if (tetSeen[tet])
+                continue;
+              tetSeen[tet] = 1;
+              tets.push_back(tet);
+              for (int a = 0; a < 4; ++a)
+                for (int b = a + 1; b < 4; ++b)
+                  localShortestEdge = std::min(
+                      localShortestEdge,
+                      std::sqrt(squaredDistance(
+                          originalSites[tetVertices[tet][a]],
+                          originalSites[tetVertices[tet][b]])));
+            }
+          std::vector<std::array<long, 4> > localTets;
+          for (std::size_t k = 0; k < tets.size(); ++k)
+            localTets.push_back(tetVertices[tets[k]]);
+          const double requested = meshPerturbationFactor * localShortestEdge *
+                                   std::ldexp(1.0, static_cast<int>(level));
+          const double used = perturbSelectedSites(
+              pointList, originalSites, selected, localTets, requested, seed);
+          if (used > 0.0) {
+            for (std::size_t k = 0; k < failureCells.size(); ++k)
+              localAttempts[failureCells[k]] = level + 1;
+            invalidateCells(selected, before);
+            perturbed = true;
+            std::cerr << "WARNING: PDMT 3D circumcentric_dual is retrying with "
+                      << "local input mesh perturbation. " << selected.size()
+                      << " interior vertices around vertex "
+                      << failureCells.front() << " were moved by at most "
+                      << used << " per coordinate (" << used / localShortestEdge
+                      << " x local shortest edge, seed " << seed
+                      << "). Boundary vertices stayed fixed." << std::endl;
+          }
+        }
+      }
+
+      if (!perturbed) {
+        const double requested = meshPerturbationFactor * shortestEdge *
+                                 std::ldexp(1.0, static_cast<int>(attempt));
+        const double used = perturbInteriorSites(
+            pointList, originalSites, fixedVertex, tetVertices, requested,
+            seed);
+        if (used == 0.0)
+          ExecError("PdmtBuildDual3D: circumcentric_dual failed and the interior vertices could not be perturbed without inverting a tetrahedron");
+        for (long vertex = 0; vertex < Th.nv; ++vertex)
+          vertexCache[vertex].valid = false;
+        std::cerr << "WARNING: PDMT 3D circumcentric_dual is retrying with "
+                  << "input mesh perturbation. Interior vertices were moved by at most "
+                  << used << " per coordinate (" << used / shortestEdge
+                  << " x shortest edge, seed " << seed
+                  << "). Boundary vertices stayed fixed." << std::endl;
+      }
+      totalRecomputed = 0;
+      for (long vertex = 0; vertex < Th.nv; ++vertex)
+        totalRecomputed += vertexCache[vertex].valid ? 0 : 1;
     }
   }
 

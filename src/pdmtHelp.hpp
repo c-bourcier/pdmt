@@ -59,6 +59,13 @@ int PdmtHelp()
                                    the first retry at this  fraction  of the input mesh's
                                    shortest edge. The cap doubles  with  each  subsequent
                                    retry (default: 1e-4).
+  --mesh_perturbation_scope    : 3D circumcentric_dual only. 'local'  moves  only  the
+                                   interior vertices within two edge rings of the cells
+                                   where construction failed, scaled by the local short-
+                                   est edge, and recomputes only the dual cells that can
+                                   change. 'global' moves all interior  vertices  and
+                                   rebuilds everything. Local falls back to global when
+                                   the failure cannot be located (default: local).
 
 ===================================================================
                             Usage Examples

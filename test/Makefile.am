@@ -21,7 +21,8 @@ EXTRA_DIST = check_2d_dual_vtu.py check_3d_planarity.py check_3d_regularization.
 	check_3s_circumcentric.py check_3s_regularization.py open_surface.msh3d \
 	non_delaunay_pair.mesh3d obtuse_delaunay_pair.mesh3d disconnected_tets.mesh \
 	near_degenerate_voronoi_vertex.mesh near_degenerate_voronoi_vertex_boundary.mesh \
-	mesh_requiring_perturbation.mesh NonDelaunayVoronoi3D.edp regular_pentagon.mesh \
+	mesh_requiring_perturbation.mesh mesh_requiring_local_perturbation.mesh \
+	NonDelaunayVoronoi3D.edp regular_pentagon.mesh \
 	regular_surface.msh3d regular_tetra.mesh3d
 
 # These tests load build-tree plugins directly and bypass run/PDMT, which
@@ -75,9 +76,11 @@ test-3d: UnitTest3D.edp NonDelaunayVoronoi3D.edp single_tetra.mesh3d \
 	python3 ./check_3d_planarity.py disconnected_tets_circumcentric_0000.vtu --check-simple --check-closed --expected-volume 0.66675
 
 test-3d-circumcentric-cli: check_3d_planarity.py near_degenerate_voronoi_vertex.mesh \
-	near_degenerate_voronoi_vertex_boundary.mesh mesh_requiring_perturbation.mesh
+	near_degenerate_voronoi_vertex_boundary.mesh mesh_requiring_perturbation.mesh \
+	mesh_requiring_local_perturbation.mesh
 	rm -f near_degenerate_voronoi_vertex_cli_0000.vtu near_degenerate_voronoi_vertex_boundary_cli_0000.vtu \
-		mesh_requiring_perturbation_cli_0000.vtu
+		mesh_requiring_perturbation_cli_0000.vtu mesh_requiring_perturbation_global_cli_0000.vtu \
+		mesh_requiring_local_perturbation_cli_0000.vtu
 	./../run/PDMT --dimension 3 --mesh near_degenerate_voronoi_vertex.mesh \
 		--mode circumcentric_dual --out_mesh near_degenerate_voronoi_vertex_cli.vtu > near_degenerate_voronoi_vertex_cli.log
 	python3 ./check_3d_planarity.py near_degenerate_voronoi_vertex_cli_0000.vtu \
@@ -92,6 +95,23 @@ test-3d-circumcentric-cli: check_3d_planarity.py near_degenerate_voronoi_vertex.
 	grep -q '^WARNING:.*input mesh perturbation' mesh_requiring_perturbation_cli.log
 	python3 ./check_3d_planarity.py mesh_requiring_perturbation_cli_0000.vtu \
 		--check-simple --check-closed --expected-volume 57574.70744405691 --volume-tolerance 1e-6
+	./../run/PDMT --dimension 3 --mesh mesh_requiring_perturbation.mesh \
+		--mode circumcentric_dual --mesh_perturbation_scope global \
+		--out_mesh mesh_requiring_perturbation_global_cli.vtu \
+		> mesh_requiring_perturbation_global_cli.log 2>&1
+	grep -q '^WARNING:.*retrying with input mesh perturbation' mesh_requiring_perturbation_global_cli.log
+	python3 ./check_3d_planarity.py mesh_requiring_perturbation_global_cli_0000.vtu \
+		--check-simple --check-closed --expected-volume 57574.70744405691 --volume-tolerance 1e-6
+	PDMT_CHECK_INCREMENTAL_REBUILD=1 ./../run/PDMT --dimension 3 \
+		--mesh mesh_requiring_local_perturbation.mesh --mode circumcentric_dual \
+		--out_mesh mesh_requiring_local_perturbation_cli.vtu \
+		> mesh_requiring_local_perturbation_cli.log 2>&1
+	grep -q '^WARNING:.*local input mesh perturbation' mesh_requiring_local_perturbation_cli.log
+	grep -q 'incremental rebuild is identical to a full rebuild' mesh_requiring_local_perturbation_cli.log
+	grep 'cells recomputed after the first attempt' mesh_requiring_local_perturbation_cli.log \
+		| awk '{ if ($$4 >= $$6) exit 1 }'
+	python3 ./check_3d_planarity.py mesh_requiring_local_perturbation_cli_0000.vtu \
+		--check-simple --check-closed --expected-volume 786574.7074440569 --volume-tolerance 1e-6
 
 test-conserve-edge: UnitTestConserveEdge.edp physical_edge.msh3d
 	$(MED_TEST_ENV) $(FFMPI) -np 1 UnitTestConserveEdge.edp -v 0 -nw > UnitTestConserveEdge.log

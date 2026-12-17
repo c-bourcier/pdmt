@@ -248,6 +248,8 @@ This mode tries to construct the geometric Voronoi cell of every tetra-mesh vert
 
 > Volume regularization with `--smooth_iterations` is not supported for `circumcentric_dual` because moving Voronoi vertices would destroy the bisector geometry.
 
+If the construction fails on round-off (nearly degenerate Voronoi vertices), PDMT retries with slightly perturbed interior vertices of the tetrahedral mesh; boundary vertices never move. `--mesh_perturbation_attempts` (default `3`, `0` disables) and `--mesh_perturbation_factor` (default `1e-4`) set the number of retries and the first displacement as a fraction of the shortest edge. With `--mesh_perturbation_scope local` (default), only the interior vertices within two edge rings of the failing cells move, scaled by the local shortest edge, and only the dual cells that these moves can change are recomputed; the result is exactly what a full rebuild from the same perturbed vertices gives. `--mesh_perturbation_scope global` moves every interior vertex and rebuilds everything; it is also used when a failure cannot be located.
+
 #### Boundary-aware 3D regularization
 
 Either barycentric 3D dual representation can be regularized by redistributing volume between neighbouring dual cells. Each pass measures the current polyhedral volumes. A boundary cell is compared directly with adjacent interior cells, rather than mostly with other truncated boundary cells. PDMT then moves the shared dual points inside their original primal edges, faces, and tetrahedra. The tetrahedral seed vertices themselves do not move:
